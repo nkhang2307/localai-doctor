@@ -1,0 +1,108 @@
+name: Build installers and portable releases
+on:
+  workflow_dispatch:
+  push:
+    tags: ['v*']
+permissions:
+  contents: read
+jobs:
+  build:
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - { os: ubuntu-24.04, target: x86_64-unknown-linux-gnu, asset: linux-x64 }
+          - { os: ubuntu-24.04-arm, target: aarch64-unknown-linux-gnu, asset: linux-arm64 }
+          - { os: windows-2022, target: x86_64-pc-windows-msvc, asset: windows-x64 }
+          - { os: windows-11-arm, target: aarch64-pc-windows-msvc, asset: windows-arm64 }
+          - { os: macos-15-intel, target: x86_64-apple-darwin, asset: macos-x64 }
+          - { os: macos-15, target: aarch64-apple-darwin, asset: macos-arm64 }
+    runs-on: ${{ matrix.os }}
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          targets: ${{ matrix.target }}
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.12'
+      - if: runner.os == 'Linux'
+        run: sudo apt-get update && sudo apt-get install -y libx11-dev libxi-dev libxcursor-dev libxrandr-dev libxkbcommon-dev libwayland-dev libgl1-mesa-dev pkg-config dpkg-dev desktop-file-utils
+      - if: runner.os == 'Windows'
+        shell: pwsh
+        run: '"RUSTFLAGS=-C target-feature=+crt-static" >> $env:GITHUB_ENV'
+      - if: runner.os == 'macOS'
+        shell: bash
+        run: echo 'MACOSX_DEPLOYMENT_TARGET=12.0' >> "$GITHUB_ENV"
+      - name: Verify lockfile for tagged release
+        if: startsWith(github.ref, 'refs/tags/v')
+        shell: bash
+        run: |
+          test -f Cargo.lock || { echo 'Commit Cargo.lock before tagging a release'; exit 1; }
+          test "$GITHUB_REF_NAME" = "v$(python -c 'import tomllib; print(tomllib.load(open("Cargo.toml", "rb"))["package"]["version"])')"
+      - name: Resolve dependencies for preview build
+        if: ${{ !startsWith(github.ref, 'refs/tags/v') }}
+        run: cargo generate-lockfile
+      - run: cargo test --locked --target ${{ matrix.target }} --all-features
+      - run: cargo build --locked --release --target ${{ matrix.target }} --bins --all-features
+      - name: Verify CLI and packages
+        shell: bash
+        run: |
+          if [ "$RUNNER_OS" = Windows ]; then suffix=.exe; else suffix=; fi
+          "target/${{ matrix.target }}/release/localai-doctor$suffix" --help
+          python scripts/package.py '${{ matrix.target }}'
+          if [ "$RUNNER_OS" = Linux ]; then
+            desktop-file-validate packaging/localai-doctor.desktop
+            dpkg-deb --contents dist/*.deb
+          fi
+      - uses: actions/upload-artifact@v4
+        with:
+          name: packages-${{ matrix.asset }}
+          path: dist/*
+          if-no-files-found: error
+  windows-installers:
+    needs: build
+    runs-on: windows-2022
+    strategy:
+      matrix:
+        arch: [x64, arm64]
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/download-artifact@v4
+        with:
+          name: packages-windows-${{ matrix.arch }}
+          path: portable
+      - name: Compile installer
+        shell: pwsh
+        run: ./scripts/windows-installer.ps1 -Arch '${{ matrix.arch }}' -PortableZip 'portable/localai-doctor-windows-${{ matrix.arch }}-portable.zip'
+      - uses: actions/upload-artifact@v4
+        with:
+          name: installer-windows-${{ matrix.arch }}
+          path: dist/*.exe
+          if-no-files-found: error
+  publish:
+    if: startsWith(github.ref, 'refs/tags/v')
+    needs: [build, windows-installers]
+    runs-on: ubuntu-24.04
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/download-artifact@v4
+        with:
+          path: assets
+          merge-multiple: true
+      - name: Verify all expected assets and create checksums
+        shell: bash
+        run: |
+          cd assets
+          for arch in x64 arm64; do
+            for file in "localai-doctor-windows-$arch-setup.exe" "localai-doctor-windows-$arch-portable.zip" "localai-doctor-macos-$arch.dmg" "localai-doctor-macos-$arch-portable.zip" "localai-doctor-linux-$arch.deb" "localai-doctor-linux-$arch-portable.tar.gz"; do
+              test -s "$file"
+            done
+          done
+          sha256sum *.exe *.zip *.dmg *.deb *.tar.gz > SHA256SUMS.txt
+      - name: Create draft release (review before publishing)
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          gh release create "$GITHUB_REF_NAME" --repo "$GITHUB_REPOSITORY" --verify-tag --draft --generate-notes assets/*

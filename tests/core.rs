@@ -1,0 +1,5 @@
+use localai_doctor::{advisor::{self, Quant}, hardware::Hardware, report};
+fn sample() -> Hardware { Hardware { os:"test".into(),arch:"x86_64".into(),cpu:"test cpu".into(),logical_cores:4,ram_bytes:8*1024*1024*1024,available_bytes:0,gpus:vec![],notes:vec![] } }
+#[test] fn zero_memory_no_fit() { assert!(advisor::recommendations(&sample(), Quant::Q4,4096).iter().all(|r| !r.fits)); }
+#[test] fn export_schema() { let v:serde_json::Value=serde_json::from_str(&report::community_json(&sample(),&[]).unwrap()).unwrap(); assert_eq!(v["schema_version"],1); assert!(v["hardware"].get("available_bytes").is_none()); assert_eq!(v["benchmarks"],serde_json::json!([])); }
+#[test] fn no_overwrite() { let path=std::env::temp_dir().join(format!("localai-doctor-test-{}-{:?}.json",std::process::id(),std::thread::current().id())); report::save_new(&path,"first").unwrap(); assert!(report::save_new(&path,"second").is_err()); assert_eq!(std::fs::read_to_string(&path).unwrap(),"first\n"); std::fs::remove_file(path).unwrap(); }

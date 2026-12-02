@@ -1,0 +1,5 @@
+/target/
+/dist/
+/localai-doctor-report.json
+.DS_Store
+__pycache__/

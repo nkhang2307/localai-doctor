@@ -1,0 +1,31 @@
+name: Cross-platform CI
+on:
+  push:
+  pull_request:
+permissions:
+  contents: read
+jobs:
+  test:
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [ubuntu-24.04, windows-2022, macos-15, macos-15-intel]
+    runs-on: ${{ matrix.os }}
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+      - if: runner.os == 'Linux'
+        run: sudo apt-get update && sudo apt-get install -y libx11-dev libxi-dev libxcursor-dev libxrandr-dev libxkbcommon-dev libwayland-dev libgl1-mesa-dev pkg-config
+      - run: cargo check --all-targets --all-features
+      - run: cargo test --all-features
+      - run: cargo test --no-default-features --bin localai-doctor
+      - run: cargo run --no-default-features --bin localai-doctor -- --help
+      - run: cargo build --release --all-features --bins
+      - if: runner.os == 'Linux'
+        run: |
+          sudo apt-get install -y xvfb xauth libgl1-mesa-dri
+          set +e
+          timeout 12s xvfb-run -a env LIBGL_ALWAYS_SOFTWARE=1 ./target/release/localai-doctor-gui
+          code=$?
+          set -e
+          if [ "$code" -ne 124 ]; then exit 1; fi

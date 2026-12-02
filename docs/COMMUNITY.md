@@ -1,0 +1,3 @@
+# Community benchmark reports
+
+Open Reports, generate a preview, review the model names and hardware details, then save JSON. Submit only if you choose to share. Add backend version, GPU offload settings, exact model quantization, context settings and power mode in the pull request description. Place the file under `benchmarks/` using a non-identifying descriptive filename. No live aggregation, ranking or database is deployed. Maintainers should verify reports and avoid mixing decode and end-to-end rates. Never include your hostname, account name, serial number, private model identifiers or private paths.

@@ -1,0 +1,9 @@
+[Desktop Entry]
+Type=Application
+Name=LocalAI Doctor
+Comment=Inspect hardware and benchmark local AI models
+Exec=localai-doctor-gui
+Icon=localai-doctor
+Terminal=false
+Categories=Utility;System;
+StartupNotify=true
