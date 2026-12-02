@@ -31,13 +31,15 @@ jobs:
           if [[ "$GITHUB_REF" == refs/tags/* ]]; then
             test "$GITHUB_REF_NAME" = "$tag"
             test -f Cargo.lock
-          elif [[ ! -f Cargo.lock ]]; then
+          else
             cargo generate-lockfile
             git config user.name 'github-actions[bot]'
             git config user.email '41898282+github-actions[bot]@users.noreply.github.com'
             git add Cargo.lock
-            git commit -m 'build: commit dependency lockfile for reproducible releases'
-            git push origin HEAD:main
+            if ! git diff --cached --quiet; then
+              git commit -m 'build: commit dependency lockfile for reproducible releases'
+              git push origin HEAD:main
+            fi
           fi
           test -s Cargo.lock
           echo "sha=$(git rev-parse HEAD)" >> "$GITHUB_OUTPUT"
@@ -130,10 +132,14 @@ jobs:
           $dir = Join-Path $temp 'LocalAI-Doctor'
           & "$dir/localai-doctor.exe" --version
           if ($LASTEXITCODE -ne 0) { throw 'Portable CLI failed' }
+          $env:LOCALAI_DOCTOR_STARTUP_LOG = Join-Path $env:RUNNER_TEMP "portable-gui-startup.log"
           $p = Start-Process "$dir/localai-doctor-gui.exe" -PassThru
           Start-Sleep -Seconds 8
           $p.Refresh()
-          if ($p.HasExited) { throw "Portable GUI exited: $($p.ExitCode)" }
+          if ($p.HasExited) {
+            if (Test-Path $env:LOCALAI_DOCTOR_STARTUP_LOG) { Get-Content $env:LOCALAI_DOCTOR_STARTUP_LOG }
+            throw "Portable GUI exited: $($p.ExitCode)"
+          }
           Stop-Process -Id $p.Id -Force
       - uses: actions/upload-artifact@v4
         with:
@@ -187,10 +193,14 @@ jobs:
           if ($p.ExitCode -ne 0) { throw "Setup failed: $($p.ExitCode)" }
           & "$dir/localai-doctor.exe" --version
           if ($LASTEXITCODE -ne 0) { throw 'Installed CLI failed' }
+          $env:LOCALAI_DOCTOR_STARTUP_LOG = Join-Path $env:RUNNER_TEMP "installed-gui-startup.log"
           $gui = Start-Process "$dir/localai-doctor-gui.exe" -PassThru
           Start-Sleep -Seconds 8
           $gui.Refresh()
-          if ($gui.HasExited) { throw "Installed GUI exited: $($gui.ExitCode)" }
+          if ($gui.HasExited) {
+            if (Test-Path $env:LOCALAI_DOCTOR_STARTUP_LOG) { Get-Content $env:LOCALAI_DOCTOR_STARTUP_LOG }
+            throw "Installed GUI exited: $($gui.ExitCode)"
+          }
           Stop-Process -Id $gui.Id -Force
           $uninstall = (Get-ChildItem "$dir/unins*.exe" | Select-Object -First 1).FullName
           $p = Start-Process $uninstall -ArgumentList @('/VERYSILENT','/SUPPRESSMSGBOXES','/NORESTART') -Wait -PassThru
