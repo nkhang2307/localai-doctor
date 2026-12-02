@@ -2,11 +2,48 @@ name: Build installers and portable releases
 on:
   workflow_dispatch:
   push:
+    branches: [main]
+    paths: ['.github/workflows/release.yml']
     tags: ['v*']
 permissions:
   contents: read
+concurrency:
+  group: release-${{ github.ref }}
+  cancel-in-progress: false
 jobs:
+  prepare:
+    if: github.ref == 'refs/heads/main' || startsWith(github.ref, 'refs/tags/v')
+    runs-on: ubuntu-24.04
+    permissions:
+      contents: write
+    outputs:
+      sha: ${{ steps.source.outputs.sha }}
+      tag: ${{ steps.source.outputs.tag }}
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+      - name: Prepare reproducible source
+        id: source
+        shell: bash
+        run: |
+          set -euo pipefail
+          tag="v$(python3 -c 'import tomllib; print(tomllib.load(open("Cargo.toml", "rb"))["package"]["version"])')"
+          if [[ "$GITHUB_REF" == refs/tags/* ]]; then
+            test "$GITHUB_REF_NAME" = "$tag"
+            test -f Cargo.lock
+          elif [[ ! -f Cargo.lock ]]; then
+            cargo generate-lockfile
+            git config user.name 'github-actions[bot]'
+            git config user.email '41898282+github-actions[bot]@users.noreply.github.com'
+            git add Cargo.lock
+            git commit -m 'build: commit dependency lockfile for reproducible releases'
+            git push origin HEAD:main
+          fi
+          test -s Cargo.lock
+          echo "sha=$(git rev-parse HEAD)" >> "$GITHUB_OUTPUT"
+          echo "tag=$tag" >> "$GITHUB_OUTPUT"
   build:
+    needs: prepare
     strategy:
       fail-fast: false
       matrix:
@@ -20,6 +57,8 @@ jobs:
     runs-on: ${{ matrix.os }}
     steps:
       - uses: actions/checkout@v4
+        with:
+          ref: ${{ needs.prepare.outputs.sha }}
       - uses: dtolnay/rust-toolchain@stable
         with:
           targets: ${{ matrix.target }}
@@ -27,47 +66,91 @@ jobs:
         with:
           python-version: '3.12'
       - if: runner.os == 'Linux'
-        run: sudo apt-get update && sudo apt-get install -y libx11-dev libxi-dev libxcursor-dev libxrandr-dev libxkbcommon-dev libwayland-dev libgl1-mesa-dev pkg-config dpkg-dev desktop-file-utils
+        run: sudo apt-get update && sudo apt-get install -y libx11-dev libxi-dev libxcursor-dev libxrandr-dev libxkbcommon-dev libwayland-dev libgl1-mesa-dev pkg-config dpkg-dev desktop-file-utils xvfb xauth libgl1-mesa-dri libxkbcommon-x11-0 libxcb-xkb1
       - if: runner.os == 'Windows'
         shell: pwsh
         run: '"RUSTFLAGS=-C target-feature=+crt-static" >> $env:GITHUB_ENV'
       - if: runner.os == 'macOS'
         shell: bash
         run: echo 'MACOSX_DEPLOYMENT_TARGET=12.0' >> "$GITHUB_ENV"
-      - name: Verify lockfile for tagged release
-        if: startsWith(github.ref, 'refs/tags/v')
-        shell: bash
-        run: |
-          test -f Cargo.lock || { echo 'Commit Cargo.lock before tagging a release'; exit 1; }
-          test "$GITHUB_REF_NAME" = "v$(python -c 'import tomllib; print(tomllib.load(open("Cargo.toml", "rb"))["package"]["version"])')"
-      - name: Resolve dependencies for preview build
-        if: ${{ !startsWith(github.ref, 'refs/tags/v') }}
-        run: cargo generate-lockfile
       - run: cargo test --locked --target ${{ matrix.target }} --all-features
       - run: cargo build --locked --release --target ${{ matrix.target }} --bins --all-features
-      - name: Verify CLI and packages
+      - name: Build and inspect packages
         shell: bash
         run: |
           if [ "$RUNNER_OS" = Windows ]; then suffix=.exe; else suffix=; fi
           "target/${{ matrix.target }}/release/localai-doctor$suffix" --help
           python scripts/package.py '${{ matrix.target }}'
-          if [ "$RUNNER_OS" = Linux ]; then
-            desktop-file-validate packaging/localai-doctor.desktop
-            dpkg-deb --contents dist/*.deb
-          fi
+      - name: Test installed DEB and portable archive
+        if: runner.os == 'Linux'
+        shell: bash
+        run: |
+          set -euo pipefail
+          desktop-file-validate packaging/localai-doctor.desktop
+          dpkg-deb --contents dist/*.deb
+          sudo apt-get install -y "$PWD"/dist/*.deb
+          localai-doctor --version
+          localai-doctor scan --json > "$RUNNER_TEMP/scan.json"
+          python -c 'import json,sys; assert isinstance(json.load(open(sys.argv[1])),dict)' "$RUNNER_TEMP/scan.json"
+          test -f /usr/share/applications/localai-doctor.desktop
+          set +e
+          timeout 12s xvfb-run -a env LIBGL_ALWAYS_SOFTWARE=1 localai-doctor-gui
+          code=$?
+          set -e
+          if [ "$code" -ne 124 ]; then echo "GUI smoke test failed: $code"; exit 1; fi
+          sudo apt-get remove -y localai-doctor
+          test ! -e /usr/bin/localai-doctor
+          mkdir -p "$RUNNER_TEMP/portable-test"
+          tar -xzf dist/*.tar.gz -C "$RUNNER_TEMP/portable-test"
+          "$RUNNER_TEMP/portable-test/LocalAI-Doctor/localai-doctor" --version
+      - name: Test macOS disk image and portable archive
+        if: runner.os == 'macOS'
+        shell: bash
+        run: |
+          set -euo pipefail
+          mount="$(mktemp -d)"
+          target="$(mktemp -d)"
+          hdiutil attach dist/*.dmg -readonly -nobrowse -mountpoint "$mount"
+          trap 'hdiutil detach "$mount" || true; rm -rf "$target"; rmdir "$mount" || true' EXIT
+          ditto "$mount/LocalAI Doctor.app" "$target/LocalAI Doctor.app"
+          app="$target/LocalAI Doctor.app"
+          codesign --verify --strict "$app"
+          test -x "$app/Contents/MacOS/localai-doctor-gui"
+          python -c 'import subprocess,sys,time; p=subprocess.Popen([sys.argv[1]]); time.sleep(8); ok=p.poll() is None; p.terminate() if ok else None; p.wait(timeout=15); sys.exit(0 if ok else 1)' "$app/Contents/MacOS/localai-doctor-gui"
+          ditto -x -k dist/*.zip "$target/portable"
+          "$target/portable/LocalAI-Doctor/localai-doctor" --version
+      - name: Test Windows portable archive
+        if: runner.os == 'Windows'
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = 'Stop'
+          $zip = (Get-ChildItem dist/*.zip).FullName
+          $temp = Join-Path $env:RUNNER_TEMP 'portable-test'
+          Expand-Archive -LiteralPath $zip -DestinationPath $temp -Force
+          $dir = Join-Path $temp 'LocalAI-Doctor'
+          & "$dir/localai-doctor.exe" --version
+          if ($LASTEXITCODE -ne 0) { throw 'Portable CLI failed' }
+          $p = Start-Process "$dir/localai-doctor-gui.exe" -PassThru
+          Start-Sleep -Seconds 8
+          $p.Refresh()
+          if ($p.HasExited) { throw "Portable GUI exited: $($p.ExitCode)" }
+          Stop-Process -Id $p.Id -Force
       - uses: actions/upload-artifact@v4
         with:
           name: packages-${{ matrix.asset }}
           path: dist/*
           if-no-files-found: error
   windows-installers:
-    needs: build
+    needs: [prepare, build]
     runs-on: windows-2022
     strategy:
+      fail-fast: false
       matrix:
         arch: [x64, arm64]
     steps:
       - uses: actions/checkout@v4
+        with:
+          ref: ${{ needs.prepare.outputs.sha }}
       - uses: actions/download-artifact@v4
         with:
           name: packages-windows-${{ matrix.arch }}
@@ -80,9 +163,40 @@ jobs:
           name: installer-windows-${{ matrix.arch }}
           path: dist/*.exe
           if-no-files-found: error
+  windows-install-tests:
+    needs: windows-installers
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - { os: windows-2022, arch: x64 }
+          - { os: windows-11-arm, arch: arm64 }
+    runs-on: ${{ matrix.os }}
+    steps:
+      - uses: actions/download-artifact@v4
+        with:
+          name: installer-windows-${{ matrix.arch }}
+          path: installer
+      - name: Install, launch and uninstall native Windows package
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = 'Stop'
+          $setup = (Get-ChildItem installer/*.exe).FullName
+          $dir = Join-Path $env:RUNNER_TEMP 'LocalAI-Doctor-installed'
+          $p = Start-Process $setup -ArgumentList @('/VERYSILENT','/SUPPRESSMSGBOXES','/NORESTART','/SP-',("/DIR=" + '"' + $dir + '"')) -Wait -PassThru
+          if ($p.ExitCode -ne 0) { throw "Setup failed: $($p.ExitCode)" }
+          & "$dir/localai-doctor.exe" --version
+          if ($LASTEXITCODE -ne 0) { throw 'Installed CLI failed' }
+          $gui = Start-Process "$dir/localai-doctor-gui.exe" -PassThru
+          Start-Sleep -Seconds 8
+          $gui.Refresh()
+          if ($gui.HasExited) { throw "Installed GUI exited: $($gui.ExitCode)" }
+          Stop-Process -Id $gui.Id -Force
+          $uninstall = (Get-ChildItem "$dir/unins*.exe" | Select-Object -First 1).FullName
+          $p = Start-Process $uninstall -ArgumentList @('/VERYSILENT','/SUPPRESSMSGBOXES','/NORESTART') -Wait -PassThru
+          if ($p.ExitCode -ne 0 -or (Test-Path "$dir/localai-doctor-gui.exe")) { throw 'Uninstall failed' }
   publish:
-    if: startsWith(github.ref, 'refs/tags/v')
-    needs: [build, windows-installers]
+    needs: [prepare, build, windows-installers, windows-install-tests]
     runs-on: ubuntu-24.04
     permissions:
       contents: write
@@ -101,8 +215,16 @@ jobs:
             done
           done
           sha256sum *.exe *.zip *.dmg *.deb *.tar.gz > SHA256SUMS.txt
-      - name: Create draft release (review before publishing)
+      - name: Create draft release for maintainer review
         env:
           GH_TOKEN: ${{ github.token }}
+          TAG: ${{ needs.prepare.outputs.tag }}
+          TARGET_SHA: ${{ needs.prepare.outputs.sha }}
+        shell: bash
         run: |
-          gh release create "$GITHUB_REF_NAME" --repo "$GITHUB_REPOSITORY" --verify-tag --draft --generate-notes assets/*
+          set -euo pipefail
+          if gh release view "$TAG" --repo "$GITHUB_REPOSITORY" >/dev/null 2>&1; then
+            echo "Release $TAG already exists; refusing to overwrite."
+            exit 1
+          fi
+          gh release create "$TAG" --repo "$GITHUB_REPOSITORY" --target "$TARGET_SHA" --title "LocalAI Doctor $TAG" --draft --notes "Native installer and portable builds with automated runner smoke tests. Physical-device verification is still required. Windows installers are unsigned; macOS apps are not notarized. Verify SHA256SUMS.txt before installing." assets/*
