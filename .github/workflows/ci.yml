@@ -16,11 +16,11 @@ jobs:
       - uses: dtolnay/rust-toolchain@stable
       - if: runner.os == 'Linux'
         run: sudo apt-get update && sudo apt-get install -y libx11-dev libxi-dev libxcursor-dev libxrandr-dev libxkbcommon-dev libwayland-dev libgl1-mesa-dev pkg-config
-      - run: cargo check --all-targets --all-features
-      - run: cargo test --all-features
-      - run: cargo test --no-default-features --bin localai-doctor
-      - run: cargo run --no-default-features --bin localai-doctor -- --help
-      - run: cargo build --release --all-features --bins
+      - run: cargo check --locked --all-targets --all-features
+      - run: cargo test --locked --all-features
+      - run: cargo test --locked --no-default-features --bin localai-doctor
+      - run: cargo run --locked --no-default-features --bin localai-doctor -- --help
+      - run: cargo build --locked --release --all-features --bins
       - if: runner.os == 'Linux'
         run: |
           sudo apt-get install -y xvfb xauth libgl1-mesa-dri libxkbcommon-x11-0 libxcb-xkb1
